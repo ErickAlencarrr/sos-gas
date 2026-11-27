@@ -55,6 +55,9 @@ export default function Home() {
   const [quantity, setQuantity] = useState(1);
   const [editTransactionId, setEditTransactionId] = useState("");
 
+  // Carrinho (venda múltipla) — usado só ao criar venda nova, não na edição
+  const [cartItems, setCartItems] = useState<{ productId: string; quantity: number; price: string }[]>([]);
+
   // Campos de Venda (Saída)
   const [price, setPrice] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("CASH");
@@ -204,6 +207,7 @@ export default function Home() {
   }, []);
 
   const openModal = () => {
+    setEditTransactionId("");
     setQuantity(1);
     setPrice("");
     setPaymentMethod("CASH");
@@ -216,8 +220,19 @@ export default function Home() {
     setNewCustomerName("");
     setIsCreatingCustomer(false);
     if (products.length > 0) setSelectedProduct(products[0].id);
+    setCartItems([{ productId: products[0]?.id || "", quantity: 1, price: "" }]);
     setIsModalOpen(true);
   };
+
+  const addCartItem = () => {
+    setCartItems(items => [...items, { productId: products[0]?.id || "", quantity: 1, price: "" }]);
+    setIsSplitPayment(false); // pagamento múltiplo só vale pra venda de 1 produto
+  };
+  const removeCartItem = (idx: number) => setCartItems(items => items.filter((_, i) => i !== idx));
+  const updateCartItem = (idx: number, patch: Partial<{ productId: string; quantity: number; price: string }>) =>
+    setCartItems(items => items.map((it, i) => (i === idx ? { ...it, ...patch } : it)));
+
+  const cartTotal = cartItems.reduce((acc, it) => acc + (parseFloat(unmaskCurrency(it.price)) || 0), 0);
 
   const handleCreateCustomer = async () => {
     if (!newCustomerName.trim()) return;
@@ -244,61 +259,139 @@ export default function Home() {
 
   const handleTransaction = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedProduct || quantity <= 0) return;
-    
-    const unmaskedPrice = unmaskCurrency(price);
+
+    // ----- EDIÇÃO: continua sendo sempre 1 produto só -----
+    if (editTransactionId) {
+      if (!selectedProduct || quantity <= 0) return;
+
+      const unmaskedPrice = unmaskCurrency(price);
+      const unmaskedCash = unmaskCurrency(splitValues.cash);
+      const unmaskedPix = unmaskCurrency(splitValues.pix);
+      const unmaskedCard = unmaskCurrency(splitValues.card);
+      const unmaskedClient = unmaskCurrency(splitValues.client);
+
+      if (isSplitPayment) {
+        const sum = (parseFloat(unmaskedCash) + parseFloat(unmaskedPix) + parseFloat(unmaskedCard) + parseFloat(unmaskedClient)).toFixed(2);
+        if (sum !== parseFloat(unmaskedPrice).toFixed(2)) {
+          toast.warning(`A soma dos valores divididos (R$ ${sum.replace('.', ',')}) não bate com o Valor Total (R$ ${parseFloat(unmaskedPrice).toFixed(2).replace('.', ',')}).`);
+          return;
+        }
+        if (parseFloat(unmaskedClient) > 0 && !selectedCustomer) {
+          toast.warning("Selecione um cliente para o valor na Conta Cliente.");
+          return;
+        }
+      } else {
+        if (paymentMethod === 'CLIENT' && !selectedCustomer) {
+          toast.warning("Selecione um cliente para a Conta Cliente.");
+          return;
+        }
+      }
+
+      setIsSubmitting(true);
+      try {
+        const payload = {
+          productId: selectedProduct,
+          type: 'OUT',
+          quantity: Number(quantity),
+          price: unmaskedPrice,
+          paymentMethod: isSplitPayment ? 'SPLIT' : paymentMethod,
+          splitValues: isSplitPayment ? { cash: unmaskedCash, pix: unmaskedPix, card: unmaskedCard, client: unmaskedClient } : undefined,
+          returnedEmpty: returnedEmpty,
+          isPendingPickup: isPendingPickup,
+          customerName: saleCustomerName.trim() || null,
+          customerId: (isSplitPayment && parseFloat(unmaskedClient) > 0) || (!isSplitPayment && paymentMethod === 'CLIENT') ? selectedCustomer : null
+        };
+
+        const res = await fetch("/api/transactions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        if(res.ok) {
+          toast.success(isPendingPickup ? "Venda registrada! Aguardando retirada." : "Venda registrada com sucesso!");
+          setIsModalOpen(false);
+          fetchProducts();
+          fetchPendingPickups();
+        } else {
+          toast.error("Erro ao salvar transação");
+        }
+      } catch (error) {
+        toast.error("Erro de conexão");
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
+
+    // ----- VENDA NOVA: carrinho com 1 ou mais produtos -----
+    if (cartItems.length === 0 || cartItems.some(it => !it.productId || it.quantity <= 0 || !unmaskCurrency(it.price))) {
+      toast.warning("Preencha produto, quantidade e preço de todos os itens.");
+      return;
+    }
+
+    const itemsWithPrice = cartItems.map(it => ({ ...it, unmaskedPrice: unmaskCurrency(it.price) }));
+    const total = itemsWithPrice.reduce((acc, it) => acc + parseFloat(it.unmaskedPrice || "0"), 0);
+
     const unmaskedCash = unmaskCurrency(splitValues.cash);
     const unmaskedPix = unmaskCurrency(splitValues.pix);
     const unmaskedCard = unmaskCurrency(splitValues.card);
     const unmaskedClient = unmaskCurrency(splitValues.client);
 
     if (isSplitPayment) {
+      if (cartItems.length > 1) {
+        toast.warning("Pagamento múltiplo (dividir) só funciona com 1 produto por venda.");
+        return;
+      }
       const sum = (parseFloat(unmaskedCash) + parseFloat(unmaskedPix) + parseFloat(unmaskedCard) + parseFloat(unmaskedClient)).toFixed(2);
-      if (sum !== parseFloat(unmaskedPrice).toFixed(2)) {
-        toast.warning(`A soma dos valores divididos (R$ ${sum.replace('.', ',')}) não bate com o Valor Total (R$ ${parseFloat(unmaskedPrice).toFixed(2).replace('.', ',')}).`);
+      if (sum !== total.toFixed(2)) {
+        toast.warning(`A soma dos valores divididos (R$ ${sum.replace('.', ',')}) não bate com o Valor Total (R$ ${total.toFixed(2).replace('.', ',')}).`);
         return;
       }
       if (parseFloat(unmaskedClient) > 0 && !selectedCustomer) {
         toast.warning("Selecione um cliente para o valor na Conta Cliente.");
         return;
       }
-    } else {
-      if (paymentMethod === 'CLIENT' && !selectedCustomer) {
-        toast.warning("Selecione um cliente para a Conta Cliente.");
-        return;
-      }
+    } else if (paymentMethod === 'CLIENT' && !selectedCustomer) {
+      toast.warning("Selecione um cliente para a Conta Cliente.");
+      return;
     }
-    
+
     setIsSubmitting(true);
     try {
-      const payload = {
-        productId: selectedProduct,
-        type: 'OUT',
-        quantity: Number(quantity),
-        price: unmaskedPrice,
-        paymentMethod: isSplitPayment ? 'SPLIT' : paymentMethod,
-        splitValues: isSplitPayment ? { cash: unmaskedCash, pix: unmaskedPix, card: unmaskedCard, client: unmaskedClient } : undefined,
-        returnedEmpty: returnedEmpty,
-        isPendingPickup: isPendingPickup,
-        customerName: saleCustomerName.trim() || null,
-        customerId: (isSplitPayment && parseFloat(unmaskedClient) > 0) || (!isSplitPayment && paymentMethod === 'CLIENT') ? selectedCustomer : null
-      };
+      for (const item of itemsWithPrice) {
+        const payload = {
+          productId: item.productId,
+          type: 'OUT',
+          quantity: Number(item.quantity),
+          price: item.unmaskedPrice,
+          paymentMethod: isSplitPayment ? 'SPLIT' : paymentMethod,
+          splitValues: isSplitPayment ? { cash: unmaskedCash, pix: unmaskedPix, card: unmaskedCard, client: unmaskedClient } : undefined,
+          returnedEmpty: returnedEmpty,
+          isPendingPickup: isPendingPickup,
+          customerName: saleCustomerName.trim() || null,
+          customerId: (isSplitPayment && parseFloat(unmaskedClient) > 0) || (!isSplitPayment && paymentMethod === 'CLIENT') ? selectedCustomer : null
+        };
 
-      const res = await fetch("/api/transactions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      if(res.ok) {
-        toast.success(isPendingPickup ? "Venda registrada! Aguardando retirada." : "Venda registrada com sucesso!");
-        setIsModalOpen(false);
-        fetchProducts();
-        fetchPendingPickups();
-      } else {
-        toast.error("Erro ao salvar transação");
+        const res = await fetch("/api/transactions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error("Falha ao registrar item do carrinho");
       }
+
+      toast.success(
+        isPendingPickup
+          ? "Venda registrada! Aguardando retirada."
+          : cartItems.length > 1
+            ? `${cartItems.length} produtos registrados com sucesso!`
+            : "Venda registrada com sucesso!"
+      );
+      setIsModalOpen(false);
+      fetchProducts();
+      fetchPendingPickups();
     } catch (error) {
-      toast.error("Erro de conexão");
+      toast.error("Erro ao salvar um dos itens. Confira em Vendas de Hoje — alguns itens podem já ter sido registrados.");
     } finally {
       setIsSubmitting(false);
     }
@@ -538,48 +631,122 @@ export default function Home() {
             </div>
             
             <form onSubmit={handleTransaction} className="space-y-6">
-              <div>
-                <label className="block text-sm font-bold text-slate-700 dark:text-slate-300 mb-2">Produto</label>
-                <select 
-                  className="w-full p-4 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl text-lg font-medium text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-brand-500"
-                  value={selectedProduct}
-                  onChange={(e) => setSelectedProduct(e.target.value)}
-                  required
-                >
-                  {products.length === 0 && <option value="">Sem produtos cadastrados</option>}
-                  {products.map(p => (
-                    <option key={p.id} value={p.id}>{p.name} (Estoque: {p.currentStock})</option>
+              {editTransactionId ? (
+                <>
+                  <div>
+                    <label className="block text-sm font-bold text-slate-700 dark:text-slate-300 mb-2">Produto</label>
+                    <select
+                      className="w-full p-4 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl text-lg font-medium text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-brand-500"
+                      value={selectedProduct}
+                      onChange={(e) => setSelectedProduct(e.target.value)}
+                      required
+                    >
+                      {products.length === 0 && <option value="">Sem produtos cadastrados</option>}
+                      {products.map(p => (
+                        <option key={p.id} value={p.id}>{p.name} (Estoque: {p.currentStock})</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-bold text-slate-700 dark:text-slate-300 mb-2">Quantidade</label>
+                    <div className="flex items-center gap-4">
+                      <button
+                        type="button"
+                        onClick={() => setQuantity(Math.max(1, quantity - 1))}
+                        className="w-14 h-14 md:w-16 md:h-16 flex items-center justify-center bg-slate-100 dark:bg-slate-900 rounded-2xl text-slate-600 dark:text-slate-300 active:scale-95 transition-transform shrink-0"
+                      >
+                        <MinusCircle className="w-8 h-8" />
+                      </button>
+                      <input
+                        type="number"
+                        min="1"
+                        className="flex-1 w-full h-14 md:h-16 text-center bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl text-3xl font-black text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-brand-500 m-0 p-0"
+                        value={quantity}
+                        onChange={(e) => setQuantity(Number(e.target.value))}
+                        required
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setQuantity(quantity + 1)}
+                        className="w-14 h-14 md:w-16 md:h-16 flex items-center justify-center bg-slate-100 dark:bg-slate-900 rounded-2xl text-slate-600 dark:text-slate-300 active:scale-95 transition-transform shrink-0"
+                      >
+                        <PlusCircle className="w-8 h-8" />
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-3">
+                  <label className="block text-sm font-bold text-slate-700 dark:text-slate-300">Produtos</label>
+                  {cartItems.map((item, idx) => (
+                    <div key={idx} className="bg-slate-50 dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3 relative">
+                      {cartItems.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => removeCartItem(idx)}
+                          title="Remover produto"
+                          className="absolute top-3 right-3 p-1.5 bg-red-50 dark:bg-red-900/20 text-red-500 dark:text-red-400 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/40"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      )}
+                      <select
+                        className="w-full p-3 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-base font-medium text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-brand-500"
+                        value={item.productId}
+                        onChange={(e) => updateCartItem(idx, { productId: e.target.value })}
+                        required
+                      >
+                        {products.length === 0 && <option value="">Sem produtos cadastrados</option>}
+                        {products.map(p => (
+                          <option key={p.id} value={p.id}>{p.name} (Estoque: {p.currentStock})</option>
+                        ))}
+                      </select>
+                      <div className="flex items-center gap-3">
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => updateCartItem(idx, { quantity: Math.max(1, item.quantity - 1) })}
+                            className="w-10 h-10 flex items-center justify-center bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-slate-600 dark:text-slate-300 active:scale-95 transition-transform shrink-0"
+                          >
+                            <MinusCircle className="w-5 h-5" />
+                          </button>
+                          <input
+                            type="number"
+                            min="1"
+                            className="w-16 h-10 text-center bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-lg font-black text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-brand-500 m-0 p-0"
+                            value={item.quantity}
+                            onChange={(e) => updateCartItem(idx, { quantity: Number(e.target.value) })}
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => updateCartItem(idx, { quantity: item.quantity + 1 })}
+                            className="w-10 h-10 flex items-center justify-center bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-slate-600 dark:text-slate-300 active:scale-95 transition-transform shrink-0"
+                          >
+                            <PlusCircle className="w-5 h-5" />
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="Preço (R$)"
+                          className="flex-1 h-10 px-3 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-base font-bold text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-brand-500"
+                          value={item.price}
+                          onChange={(e) => updateCartItem(idx, { price: maskCurrency(e.target.value) })}
+                          required
+                        />
+                      </div>
+                    </div>
                   ))}
-                </select>
-              </div>
-              
-              <div>
-                <label className="block text-sm font-bold text-slate-700 dark:text-slate-300 mb-2">Quantidade</label>
-                <div className="flex items-center gap-4">
-                  <button 
-                    type="button" 
-                    onClick={() => setQuantity(Math.max(1, quantity - 1))} 
-                    className="w-14 h-14 md:w-16 md:h-16 flex items-center justify-center bg-slate-100 dark:bg-slate-900 rounded-2xl text-slate-600 dark:text-slate-300 active:scale-95 transition-transform shrink-0"
+                  <button
+                    type="button"
+                    onClick={addCartItem}
+                    className="w-full p-3 border-2 border-dashed border-brand-300 dark:border-brand-800 text-brand-600 dark:text-brand-400 rounded-2xl font-bold text-sm flex items-center justify-center gap-2 hover:bg-brand-50 dark:hover:bg-brand-900/20 transition-colors"
                   >
-                    <MinusCircle className="w-8 h-8" />
-                  </button>
-                  <input 
-                    type="number" 
-                    min="1" 
-                    className="flex-1 w-full h-14 md:h-16 text-center bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl text-3xl font-black text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-brand-500 m-0 p-0"
-                    value={quantity}
-                    onChange={(e) => setQuantity(Number(e.target.value))}
-                    required
-                  />
-                  <button 
-                    type="button" 
-                    onClick={() => setQuantity(quantity + 1)} 
-                    className="w-14 h-14 md:w-16 md:h-16 flex items-center justify-center bg-slate-100 dark:bg-slate-900 rounded-2xl text-slate-600 dark:text-slate-300 active:scale-95 transition-transform shrink-0"
-                  >
-                    <PlusCircle className="w-8 h-8" />
+                    <PlusCircle className="w-5 h-5" /> Adicionar outro produto
                   </button>
                 </div>
-              </div>
+              )}
 
               <div>
                 <label htmlFor="sale-customer-name" className="block text-sm font-bold text-slate-700 dark:text-slate-300 mb-2">
@@ -599,17 +766,24 @@ export default function Home() {
 
               {/* OPÇÕES EXTRAS PARA VENDA (OUT) */}
               <div className="bg-brand-50 dark:bg-brand-900/20 p-4 md:p-5 rounded-3xl border border-brand-100 dark:border-brand-800/30 space-y-4">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-500 mb-1">Valor Total Cobrado (R$)</label>
-                    <input 
-                      type="text" 
-                      placeholder="Ex: 110,00"
-                      className="w-full p-4 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl text-xl font-bold outline-none focus:ring-2 focus:ring-brand-500" 
-                      value={price} 
-                      onChange={(e) => setPrice(maskCurrency(e.target.value))} 
-                      required 
-                    />
-                  </div>
+                  {editTransactionId ? (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-500 mb-1">Valor Total Cobrado (R$)</label>
+                      <input
+                        type="text"
+                        placeholder="Ex: 110,00"
+                        className="w-full p-4 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl text-xl font-bold outline-none focus:ring-2 focus:ring-brand-500"
+                        value={price}
+                        onChange={(e) => setPrice(maskCurrency(e.target.value))}
+                        required
+                      />
+                    </div>
+                  ) : (
+                    <div className="flex justify-between items-center bg-white dark:bg-slate-950 p-4 rounded-2xl border border-slate-200 dark:border-slate-800">
+                      <span className="text-sm font-bold text-slate-500">Total da Venda {cartItems.length > 1 ? `(${cartItems.length} produtos)` : ''}</span>
+                      <span className="text-xl font-black text-brand-600 dark:text-brand-400">R$ {cartTotal.toFixed(2).replace('.', ',')}</span>
+                    </div>
+                  )}
                   <div>
                     <label className="block text-xs font-bold text-slate-500 mb-2">Forma de Pagamento</label>
                     <div className="grid grid-cols-2 gap-2">
@@ -628,15 +802,17 @@ export default function Home() {
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between bg-slate-50 dark:bg-slate-900 p-3 rounded-xl border border-slate-200 dark:border-slate-800 mt-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-bold text-slate-700 dark:text-slate-300">Pagamento Múltiplo (Dividir)</span>
+                  {(editTransactionId || cartItems.length === 1) && (
+                    <div className="flex items-center justify-between bg-slate-50 dark:bg-slate-900 p-3 rounded-xl border border-slate-200 dark:border-slate-800 mt-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-slate-700 dark:text-slate-300">Pagamento Múltiplo (Dividir)</span>
+                      </div>
+                      <label className="relative inline-flex items-center cursor-pointer">
+                        <input type="checkbox" className="sr-only peer" checked={isSplitPayment} onChange={(e) => { setIsSplitPayment(e.target.checked); if (e.target.checked) setPaymentMethod(''); }} />
+                        <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-slate-600 peer-checked:bg-brand-500"></div>
+                      </label>
                     </div>
-                    <label className="relative inline-flex items-center cursor-pointer">
-                      <input type="checkbox" className="sr-only peer" checked={isSplitPayment} onChange={(e) => { setIsSplitPayment(e.target.checked); if (e.target.checked) setPaymentMethod(''); }} />
-                      <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-slate-600 peer-checked:bg-brand-500"></div>
-                    </label>
-                  </div>
+                  )}
 
                   {isSplitPayment && (
                     <div className="bg-slate-50 dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3">
